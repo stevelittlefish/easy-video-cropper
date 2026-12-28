@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds the app and adds it to your applications menu.
+# Adds the app to your applications menu. A downloaded release includes the
+# app ready to run; from the source code, this builds it first.
 #   ./install.sh               install for the current user
 #   ./install.sh --uninstall   remove it again
 # Set PREFIX to install somewhere other than ~/.local.
@@ -31,8 +32,12 @@ for tool in ffmpeg ffprobe; do
     command -v "$tool" >/dev/null || echo "Warning: $tool is not installed; the app needs it." >&2
 done
 
-cargo build --release --locked
-install -Dm755 "target/release/$app" "$bin"
+built=$app
+if [[ ! -f $built ]]; then
+    cargo build --release --locked
+    built=target/release/$app
+fi
+install -Dm755 "$built" "$bin"
 install -Dm644 assets/icon.svg "$svg"
 install -Dm644 assets/icon-256.png "$png"
 install -d "$(dirname "$desktop")"

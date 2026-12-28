@@ -1,0 +1,119 @@
+# Tests and packages the app on every push. Pushing a v* tag (see
+# make_release.sh) also publishes a GitHub Release with the download.
+
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg libasound2-dev pkg-config
+      - name: Format check
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+
+  build:
+    name: Linux / amd64
+    # An older system than the test job, so the binary runs on older ones too:
+    # its glibc (2.35) is the minimum for users.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ffmpeg libasound2-dev pkg-config desktop-file-utils \
+            xvfb xauth libgl1-mesa-dri libgl1 libegl1 \
+            libx11-xcb1 libxcursor1 libxi6 libxkbcommon-x11-0
+      - name: Work out the version
+        run: |
+          # Tag builds are named after the tag; other runs get the short commit hash.
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "VERSION=$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=dev-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          fi
+      - name: Build
+        run: cargo build --release --locked
+      - name: Test with this system's older FFmpeg
+        # That test makes its sample with an option from FFmpeg 6.
+        run: cargo test --release --locked -- --skip extra_tracks
+      - name: Package
+        run: |
+          name="easy-video-cropper-$VERSION-linux-amd64"
+          mkdir -p "dist/$name"
+          cp -r target/release/easy-video-cropper install.sh assets README.md LICENSE "dist/$name/"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+      - name: Check the package installs and runs
+        run: |
+          mkdir try && tar -xzf dist/*.tar.gz -C try
+          export PREFIX="$PWD/installed"
+          # Without cargo, to be sure it installs the bundled binary.
+          (cd try/*/ && env PATH=/usr/bin:/bin ./install.sh)
+          desktop-file-validate "$PREFIX"/share/applications/*.desktop
+          status=0
+          timeout 5 xvfb-run -a "$PREFIX/bin/easy-video-cropper" || status=$?
+          # 124: still running happily when time was up.
+          [ "$status" = 124 ]
+          (cd try/*/ && ./install.sh --uninstall)
+          test ! -e "$PREFIX/bin/easy-video-cropper"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: easy-video-cropper-${{ env.VERSION }}-linux-amd64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish release
+    needs: [test, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum *.tar.gz > SHA256SUMS
+      - name: Create the release and attach the downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+          gh release upload "$TAG" --clobber dist/*.tar.gz dist/SHA256SUMS
