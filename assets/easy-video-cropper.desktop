@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Easy Video Cropper
+GenericName=Video Trimmer
+Comment=Trim the start and end of a video without re-encoding
+Exec=easy-video-cropper %f
+Icon=easy-video-cropper
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+Keywords=trim;cut;crop;clip;lossless;ffmpeg;
+MimeType=video/mp4;video/quicktime;video/x-matroska;video/webm;video/x-msvideo;video/mp2t;video/mpeg;video/x-m4v;video/3gpp;video/ogg;video/x-flv;video/x-ms-wmv;
+StartupWMClass=easy-video-cropper
+StartupNotify=true
