@@ -396,20 +396,22 @@ mod tests {
         for name in ["a.mp4", "a.mkv"] {
             let info = sample(&dir, name, H264);
             let first_frame = info.keyframes(&AtomicBool::new(false)).unwrap()[0].pts;
-            // Not on frame boundaries, which Matroska rounds to 1 ms.
-            for (first, step) in [(0.05, 0.4), (4.21, 0.137), (6.035, 1.0 / 30.0)] {
+            let time_of = |frame: usize| first_frame + frame as f64 / 30.0;
+            for (first, every) in [(1, 12), (126, 4), (180, 1)] {
+                // In the middle of a frame: at the boundary between two,
+                // Matroska's rounding to 1 ms makes either one right.
+                let (start, step) = (time_of(first) + 0.5 / 30.0, every as f64 / 30.0);
                 let mut got = Vec::new();
-                info.filmstrip(first, step, 6, info.preview_size(), |i, rgba| {
+                info.filmstrip(start, step, 6, info.preview_size(), |i, rgba| {
                     assert_eq!(i, got.len());
                     got.push(rgba);
                     true
                 });
-                assert_eq!(got.len(), 6, "{name} from {first}");
+                assert_eq!(got.len(), 6, "{name} from frame {first}");
                 for (i, rgba) in got.iter().enumerate() {
-                    let t = first + i as f64 * step - first_frame;
-                    let showing = (t * 30.0 + 0.001).floor() / 30.0 + first_frame;
-                    let same = info.frame_at(showing).as_ref() == Some(rgba);
-                    assert!(same, "{name}: tile {i} from {first} by {step}");
+                    let frame = first + i * every;
+                    let same = info.frame_at(time_of(frame)).as_ref() == Some(rgba);
+                    assert!(same, "{name}: tile {i} isn't frame {frame}");
                 }
             }
         }
