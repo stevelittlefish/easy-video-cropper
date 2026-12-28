@@ -389,4 +389,30 @@ mod tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn filmstrip_shows_exact_frames() {
+        let dir = temp_dir("strip");
+        for name in ["a.mp4", "a.mkv"] {
+            let info = sample(&dir, name, H264);
+            let first_frame = info.keyframes(&AtomicBool::new(false)).unwrap()[0].pts;
+            // Not on frame boundaries, which Matroska rounds to 1 ms.
+            for (first, step) in [(0.05, 0.4), (4.21, 0.137), (6.035, 1.0 / 30.0)] {
+                let mut got = Vec::new();
+                info.filmstrip(first, step, 6, info.preview_size(), |i, rgba| {
+                    assert_eq!(i, got.len());
+                    got.push(rgba);
+                    true
+                });
+                assert_eq!(got.len(), 6, "{name} from {first}");
+                for (i, rgba) in got.iter().enumerate() {
+                    let t = first + i as f64 * step - first_frame;
+                    let showing = (t * 30.0 + 0.001).floor() / 30.0 + first_frame;
+                    let same = info.frame_at(showing).as_ref() == Some(rgba);
+                    assert!(same, "{name}: tile {i} from {first} by {step}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

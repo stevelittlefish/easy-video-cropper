@@ -46,12 +46,20 @@ Open a video with the button, by dropping it on the window, or from your file
 manager. Drag the yellow handles, or play to the right spot and press
 **Set start** or **Set end**. You can also type the times.
 
+For fine editing, scroll on the timeline to zoom in around the pointer, down to
+single frames. Drag the bar underneath to move along, or scroll sideways (or
+with Shift).
+
+Saving starts in the folder you last saved to, with a name that isn't taken yet,
+so cutting several clips from one video is quick.
+
 | Key | Does |
 | --- | --- |
 | Space | Play or pause |
 | I / O | Set the start / end to the current position |
 | ← / → | Step one frame (one second with Shift) |
 | Home / End | Go to the start / end of the trimmed part |
+| + / − / 0 | Zoom in / zoom out / show the whole video |
 | Ctrl+O / Ctrl+S | Open / save |
 
 ## Why the start snaps

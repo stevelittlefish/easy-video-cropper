@@ -2,11 +2,13 @@
 
 mod app;
 mod export;
+mod folders;
 mod media;
 mod player;
 mod theme;
 mod timecode;
 mod timeline;
+mod zoom;
 
 use eframe::egui;
 

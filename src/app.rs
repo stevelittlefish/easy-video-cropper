@@ -1,14 +1,18 @@
 use crate::export::{self, Cut, ExportError};
+use crate::folders;
 use crate::media::{self, Keyframe, MediaInfo};
 use crate::player::Player;
-use crate::timeline::{self, Grab};
+use crate::timeline::{self, Grab, Tiles};
+use crate::zoom::Zoom;
 use crate::{theme, timecode};
 use eframe::egui::{self, Align, Button, Color32, Key, Layout, Modifiers, Rect, RichText, vec2};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 pub const TITLE: &str = "Easy Video Cropper";
 
@@ -18,6 +22,13 @@ const VIDEO_EXTENSIONS: &[&str] = &[
 ];
 const THUMB_HEIGHT: f32 = timeline::STRIP_HEIGHT * 1.5;
 const THUMB_THREADS: usize = 4;
+/// Extra thumbnails kept from zooming in, before the oldest are dropped.
+const MAX_DETAIL: usize = 300;
+/// Zoomed in to this many seconds, the filmstrip shows exact frames. Beyond
+/// that they'd take too long to decode, and the nearest keyframe will do.
+const EXACT_SPAN: f64 = 15.0;
+/// How long the timeline must rest before it's worth fetching thumbnails.
+const SETTLE: Duration = Duration::from_millis(200);
 
 /// Results from background threads. The number says which opened video a
 /// result belongs to, so late ones for a previous video can be ignored.
@@ -26,10 +37,27 @@ enum Msg {
     PickedOutput(Option<PathBuf>),
     Opened(u64, Result<MediaInfo, String>),
     Keyframes(u64, Vec<Keyframe>),
-    Thumb(u64, usize, [usize; 2], Vec<u8>),
+    Thumb(u64, Thumb<Vec<u8>>),
     Still(u64, u64, Vec<u8>),
     Progress(f32),
     Exported(PathBuf, Result<(), ExportError>),
+}
+
+struct Thumb<Image> {
+    time: f64,
+    image: Image,
+    /// Fetched for the whole video when it was opened.
+    overview: bool,
+    /// Shows precisely `time`, rather than a keyframe somewhere near it.
+    exact: bool,
+}
+
+/// Asks for thumbnails at `first`, `first + step`, …
+struct ThumbRequest {
+    first: f64,
+    step: f64,
+    count: usize,
+    exact: bool,
 }
 
 /// Sends to the UI thread, and wakes it up.
@@ -68,6 +96,7 @@ pub struct App {
     dialog_open: bool,
     video: Option<Video>,
     export: Option<Export>,
+    save_folder: Option<PathBuf>,
     status: Status,
 }
 
@@ -82,7 +111,14 @@ struct Video {
     end: f64,
     playhead: f64,
     picture: Option<egui::TextureHandle>,
-    thumbs: Vec<Option<egui::TextureHandle>>,
+    thumbs: Vec<Thumb<egui::TextureHandle>>,
+    /// More of them, fetched after zooming in.
+    detail: VecDeque<Thumb<egui::TextureHandle>>,
+    thumb_requests: Sender<ThumbRequest>,
+    thumb_size: [usize; 2],
+    zoom: Zoom,
+    /// The tiles last shown, since when, and whether that's been acted on.
+    tiles: Option<(Tiles, Instant, bool)>,
     stills: Sender<(u64, f64)>,
     /// Stills numbered below this are out of date.
     oldest_still: u64,
@@ -131,12 +167,28 @@ impl Video {
                         return;
                     }
                     let t = info.duration * (i as f64 + 0.5) / thumb_count as f64;
-                    if let Some(rgba) = info.thumbnail(t, thumb_size) {
-                        mailbox.send(Msg::Thumb(id, i, thumb_size, rgba));
+                    if let Some(image) = info.thumbnail(t, thumb_size) {
+                        let thumb = Thumb {
+                            time: t,
+                            image,
+                            overview: true,
+                            exact: false,
+                        };
+                        mailbox.send(Msg::Thumb(id, thumb));
                     }
                 }
             });
         }
+
+        let (thumb_requests, requests) = channel();
+        std::thread::spawn({
+            let (info, mailbox) = (info.clone(), mailbox.clone());
+            move || {
+                fetch_detail(&info, thumb_size, &requests, |t| {
+                    mailbox.send(Msg::Thumb(id, t))
+                })
+            }
+        });
 
         // Decodes one still at a time, always skipping to the latest request.
         let (stills, requests) = channel::<(u64, f64)>();
@@ -159,7 +211,12 @@ impl Video {
             end: info.duration,
             playhead: 0.0,
             picture: None,
-            thumbs: vec![None; thumb_count],
+            thumbs: Vec::new(),
+            detail: VecDeque::new(),
+            thumb_requests,
+            thumb_size,
+            zoom: Zoom::new(info.duration, info.frame_len()),
+            tiles: None,
             stills,
             oldest_still: 0,
             last_still: 0,
@@ -239,7 +296,12 @@ impl Video {
             return;
         };
         let (position, picture) = player.tick();
+        let was_visible = self.zoom.contains(self.playhead);
         self.playhead = position.min(self.stop_at);
+        // Follow playback, unless the user has scrolled away from it.
+        if was_visible && !self.zoom.contains(self.playhead) {
+            self.zoom.turn_page(self.playhead);
+        }
         if let Some(rgba) = picture {
             self.show_picture(ctx, &rgba);
         }
@@ -301,6 +363,7 @@ impl Video {
                 self.seek(self.end);
             }
             Grab::Playhead => self.seek(t),
+            Grab::Bar => {}
         }
     }
 
@@ -323,14 +386,108 @@ impl Video {
         }
     }
 
-    fn suggested_name(&self) -> String {
+    fn suggested_name(&self, folder: &Path) -> String {
         let stem = self.info.path.file_stem().unwrap_or_default();
-        format!("{} trimmed.{}", stem.to_string_lossy(), self.extension())
+        folders::free_name(folder, &stem.to_string_lossy(), &self.extension())
+    }
+
+    /// Zooms around the playhead, or the middle if that's out of view.
+    fn zoom_by(&mut self, factor: f64) {
+        let anchor = if self.zoom.contains(self.playhead) {
+            self.playhead
+        } else {
+            self.zoom.from() + self.zoom.span() / 2.0
+        };
+        self.zoom.zoom(factor, anchor);
+    }
+
+    /// The best thumbnail so far for a tile `step` long around `t`.
+    fn thumb(&self, t: f64, step: f64) -> Option<egui::TextureId> {
+        let distance = |thumb: &Thumb<_>| (thumb.time - t).abs();
+        let nearest = |exact: bool| {
+            let all = self.thumbs.iter().chain(&self.detail);
+            all.filter(|thumb| !exact || (thumb.exact && distance(thumb) <= step / 2.0))
+                .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+        };
+        let best = nearest(true).or_else(|| nearest(false));
+        best.map(|thumb| thumb.image.id())
+    }
+
+    /// Once the timeline has settled, fetches the thumbnails it lacks.
+    fn fetch_thumbs(&mut self, ctx: &egui::Context, tiles: Tiles) {
+        let since = match self.tiles {
+            Some((shown, _, true)) if shown == tiles => return,
+            Some((shown, since, _)) if shown == tiles => since,
+            _ => Instant::now(),
+        };
+        let settled = since.elapsed() >= SETTLE;
+        self.tiles = Some((tiles, since, settled));
+        if !settled {
+            ctx.request_repaint_after(SETTLE);
+            return;
+        }
+        let exact = self.zoom.span() <= EXACT_SPAN;
+        if !exact && !self.zoom.is_zoomed() {
+            return; // The overview is just right.
+        }
+        let lacking = |i: &usize| {
+            let t = tiles.time(*i);
+            let near = |thumb: &Thumb<_>| (thumb.time - t).abs() < tiles.step * 0.25;
+            let mut all = self.thumbs.iter().chain(&self.detail);
+            t < self.info.duration && !all.any(|thumb| near(thumb) && (thumb.exact || !exact))
+        };
+        let mut all = tiles.first..tiles.first + tiles.count;
+        if let Some(first) = all.clone().find(lacking)
+            && let Some(last) = all.rfind(lacking)
+        {
+            let _ = self.thumb_requests.send(ThumbRequest {
+                first: tiles.time(first),
+                step: tiles.step,
+                count: last - first + 1,
+                exact,
+            });
+        }
     }
 
     fn extension(&self) -> String {
         let ext = self.info.path.extension().unwrap_or("mp4".as_ref());
         ext.to_string_lossy().into_owned()
+    }
+}
+
+/// Answers thumbnail requests, dropping whatever it's doing for a newer one.
+fn fetch_detail(
+    info: &MediaInfo,
+    size: [usize; 2],
+    requests: &Receiver<ThumbRequest>,
+    send: impl Fn(Thumb<Vec<u8>>),
+) {
+    let mut newer = None;
+    while let Some(request) = newer.take().or_else(|| requests.recv().ok()) {
+        let request = requests.try_iter().last().unwrap_or(request);
+        let time = |i: usize| request.first + i as f64 * request.step;
+        // Sends one, and says whether to go on.
+        let mut deliver = |i: usize, image: Vec<u8>| {
+            send(Thumb {
+                time: time(i),
+                image,
+                overview: false,
+                exact: request.exact,
+            });
+            newer = requests.try_iter().last();
+            newer.is_none()
+        };
+        if request.exact {
+            info.filmstrip(request.first, request.step, request.count, size, deliver);
+        } else {
+            for i in 0..request.count {
+                if let Some(image) = info.thumbnail(time(i), size)
+                    && !deliver(i, image)
+                {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -354,6 +511,7 @@ impl App {
             dialog_open: false,
             video: None,
             export: None,
+            save_folder: folders::recall(),
             status: Status::None,
         };
         if let Some(file) = file {
@@ -413,17 +571,22 @@ impl App {
             return;
         };
         video.pause();
-        let mut dialog = rfd::FileDialog::new()
+        let beside = video.info.path.parent().unwrap_or(Path::new("/"));
+        let remembered = self.save_folder.as_deref().filter(|f| f.is_dir());
+        let folder = remembered.unwrap_or(beside);
+        let dialog = rfd::FileDialog::new()
             .set_title("Save trimmed video")
-            .set_file_name(video.suggested_name());
-        if let Some(dir) = video.info.path.parent() {
-            dialog = dialog.set_directory(dir);
-        }
+            .set_directory(folder)
+            .set_file_name(video.suggested_name(folder));
         self.dialog(frame, dialog, |d| Msg::PickedOutput(d.save_file()));
     }
 
     fn start_export(&mut self, mut output: PathBuf) {
         let Some(video) = &self.video else { return };
+        if let Some(folder) = output.parent() {
+            folders::remember(folder);
+            self.save_folder = Some(folder.to_owned());
+        }
         if output.extension().is_none() {
             output.set_extension(video.extension());
             // The dialog only asked about replacing the name as typed.
@@ -502,11 +665,24 @@ impl App {
                         }
                     }
                 }
-                Msg::Thumb(id, i, size, rgba) => {
+                Msg::Thumb(id, thumb) => {
                     if let Some(video) = self.video_numbered(id) {
                         let options = egui::TextureOptions::LINEAR;
-                        let image = color_image(size, &rgba);
-                        video.thumbs[i] = Some(ctx.load_texture("thumb", image, options));
+                        let image = color_image(video.thumb_size, &thumb.image);
+                        let thumb = Thumb {
+                            time: thumb.time,
+                            image: ctx.load_texture("thumb", image, options),
+                            overview: thumb.overview,
+                            exact: thumb.exact,
+                        };
+                        if thumb.overview {
+                            video.thumbs.push(thumb);
+                        } else {
+                            video.detail.push_back(thumb);
+                            if video.detail.len() > MAX_DETAIL {
+                                video.detail.pop_front();
+                            }
+                        }
                     }
                 }
                 Msg::Still(id, n, rgba) => {
@@ -548,6 +724,15 @@ impl App {
         if pressed(Modifiers::NONE, Key::O) {
             video.set_end(video.playhead);
         }
+        if pressed(Modifiers::NONE, Key::Plus) || pressed(Modifiers::NONE, Key::Equals) {
+            video.zoom_by(2.0);
+        }
+        if pressed(Modifiers::NONE, Key::Minus) {
+            video.zoom_by(0.5);
+        }
+        if pressed(Modifiers::NONE, Key::Num0) {
+            video.zoom.fit();
+        }
         let frame_len = video.info.frame_len();
         for (modifiers, key, target) in [
             (Modifiers::SHIFT, Key::ArrowLeft, video.playhead - 1.0),
@@ -560,6 +745,7 @@ impl App {
             if pressed(modifiers, key) {
                 video.pause();
                 video.seek(target);
+                video.zoom.reveal(video.playhead);
             }
         }
     }
@@ -597,17 +783,24 @@ impl App {
             start: video.start,
             end: video.end,
             playhead: video.playhead,
-            thumbs: &video.thumbs,
+            thumb: &|t, step| video.thumb(t, step),
             aspect: video.info.aspect(),
             ticks: &mut ticks,
         };
-        let out = timeline::show(ui, &mut video.grabbed, view);
+        let (mut grabbed, mut zoom) = (video.grabbed, video.zoom.clone());
+        let out = timeline::show(ui, &mut grabbed, &mut zoom, view);
+        (video.grabbed, video.zoom) = (grabbed, zoom);
+        video.fetch_thumbs(ui.ctx(), out.tiles);
         if out.pressed {
             video.resume_after_drag = video.player.is_some();
         }
         if let Some((grab, t)) = out.dragging {
             video.pause();
             video.drag(grab, t);
+        }
+        if out.released {
+            // The start may have snapped to somewhere out of view.
+            video.zoom.reveal(video.playhead);
         }
         if out.released && video.resume_after_drag && video.player.is_none() {
             video.play(ui.ctx());
@@ -652,6 +845,11 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Open…").on_hover_text("Ctrl+O").clicked() {
                     self.ask_input(frame);
+                }
+                if let Some(video) = &mut self.video {
+                    ui.add_space(8.0);
+                    zoom_buttons(ui, video);
+                    ui.add_space(8.0);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     self.status_text(ui)
@@ -703,7 +901,7 @@ impl App {
             ui.colored_label(theme::MUTED, "Finding the points where a cut can start…");
         } else {
             let text = format!(
-                "Keeping {}. The start snaps to the tick marks, the only places this video can be cut without re-encoding.",
+                "Keeping {}. The start snaps to the tick marks, where a cut needs no re-encoding.",
                 timecode::format(video.end - video.start)
             );
             let text = RichText::new(text).small().color(theme::MUTED);
@@ -827,6 +1025,25 @@ fn play_button(ui: &mut egui::Ui, playing: bool) -> egui::Response {
     response.on_hover_text(format!("{label} (Space)"))
 }
 
+/// Laid out from right to left.
+fn zoom_buttons(ui: &mut egui::Ui, video: &mut Video) {
+    let mut button = |label: &str, enabled: bool, hint: &str| {
+        let button = Button::new(label).min_size(vec2(32.0, 32.0));
+        let response = ui.add_enabled(enabled, button).on_hover_text(hint);
+        response.clicked()
+    };
+    let (zoomed, closer) = (video.zoom.is_zoomed(), video.zoom.can_zoom_in());
+    if button("Fit", zoomed, "Show the whole video (0)") {
+        video.zoom.fit();
+    }
+    if button("+", closer, "Zoom in (+, or scroll on the timeline)") {
+        video.zoom_by(2.0);
+    }
+    if button("−", zoomed, "Zoom out (−)") {
+        video.zoom_by(0.5);
+    }
+}
+
 /// Shows the start or end time, and lets it be typed.
 fn time_field(ui: &mut egui::Ui, video: &mut Video, which: Grab) {
     let value = match which {
@@ -857,6 +1074,7 @@ fn time_field(ui: &mut egui::Ui, video: &mut Video, which: Grab) {
                 video.set_end(t);
                 video.seek(video.end);
             }
+            video.zoom.reveal(video.playhead);
         }
     } else if response.has_focus() {
         video.editing = Some((which, text));

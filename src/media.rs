@@ -202,6 +202,44 @@ impl MediaInfo {
             .or_else(|| self.grab(t, &["-noaccurate_seek"], size))
     }
 
+    /// Exact pictures at `first`, `first + step`, … from a single decode, which
+    /// is much quicker than seeking to each. Stops early if `each` says so.
+    pub fn filmstrip(
+        &self,
+        first: f64,
+        step: f64,
+        count: usize,
+        size: [usize; 2],
+        mut each: impl FnMut(usize, Vec<u8>) -> bool,
+    ) {
+        // Start a frame early to catch the picture already showing at `first`,
+        // then shift time back. Rounding up means "the latest frame so far".
+        let seek = (first - self.frame_len()).max(0.0);
+        let filter = format!(
+            "setpts=PTS-{}/TB,fps={}:start_time=0:round=up,scale={}:{}:flags=bilinear,setsar=1",
+            secs(first - seek),
+            1.0 / step,
+            size[0],
+            size[1]
+        );
+        let child = command("ffmpeg")
+            .args(["-nostdin", "-ss", &secs(seek), "-i"])
+            .arg(&self.path)
+            .args(["-map", &format!("0:{}", self.video_index)])
+            .args(["-vf", &filter, "-frames:v", &count.to_string()])
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+            .spawn();
+        let Ok(child) = child else { return };
+        let mut child = KillOnDrop(child);
+        let mut out = child.0.stdout.take().unwrap();
+        for i in 0..count {
+            let mut buf = vec![0; size[0] * size[1] * 4];
+            if out.read_exact(&mut buf).is_err() || !each(i, buf) {
+                return;
+            }
+        }
+    }
+
     /// Lists every keyframe. This reads the whole file (without decoding), so
     /// it can take a few seconds for large ones. Returns `None` if cancelled.
     pub fn keyframes(&self, cancel: &AtomicBool) -> Option<Vec<Keyframe>> {
